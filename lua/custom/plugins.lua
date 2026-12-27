@@ -91,13 +91,271 @@ local plugins = {
     end,
   },
   --========== UTILS ============
+  -- {
+  --   "j-hui/fidget.nvim",
+  --   tag = "legacy",
+  --   event = "VeryLazy",
+  --   opts = {
+  --     window = {
+  --       blend = 0,
+  --     },
+  --   },
+  -- },
   {
-    "j-hui/fidget.nvim",
-    tag = "legacy",
-    event = "VeryLazy",
+    "esmuellert/codediff.nvim",
+    cmd = "CodeDiff",
+    opts = {},
+    config = function(_, opts)
+      require("codediff").setup(opts)
+
+      local sentinel
+      local redirecting = false
+      local last_buf = {}
+
+      local function find_codediff_tab()
+        for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
+          if require("codediff").get_session(tabpage) then
+            return tabpage
+          end
+        end
+      end
+
+      local function ensure_sentinel()
+        if sentinel and vim.api.nvim_buf_is_valid(sentinel) then
+          return sentinel
+        end
+        sentinel = vim.api.nvim_create_buf(true, true)
+        pcall(vim.api.nvim_buf_set_name, sentinel, "CodeDiff")
+        vim.bo[sentinel].buflisted = true
+        vim.bo[sentinel].bufhidden = "hide"
+        vim.bo[sentinel].filetype = "codediff-tab"
+        return sentinel
+      end
+
+      local function sync_sentinel_to_tabs()
+        local s = ensure_sentinel()
+        for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
+          local ok, bufs = pcall(function()
+            return vim.t[tabpage].bufs
+          end)
+          if ok and type(bufs) == "table" then
+            for i = #bufs, 1, -1 do
+              if bufs[i] == s then
+                table.remove(bufs, i)
+              end
+            end
+            bufs[#bufs + 1] = s
+            vim.t[tabpage].bufs = bufs
+          end
+        end
+      end
+
+      local function remove_sentinel()
+        local s = sentinel
+        if not s then
+          return
+        end
+        for _, tabpage in ipairs(vim.api.nvim_list_tabpages()) do
+          local ok, bufs = pcall(function()
+            return vim.t[tabpage].bufs
+          end)
+          if ok and type(bufs) == "table" then
+            for i = #bufs, 1, -1 do
+              if bufs[i] == s then
+                table.remove(bufs, i)
+              end
+            end
+            vim.t[tabpage].bufs = bufs
+          end
+        end
+        sentinel = nil
+        if vim.api.nvim_buf_is_valid(s) then
+          pcall(vim.api.nvim_buf_delete, s, { force = true })
+        end
+      end
+
+      local function redirect_from_sentinel()
+        if redirecting or vim.api.nvim_get_current_buf() ~= sentinel then
+          return
+        end
+        local source_win = vim.api.nvim_get_current_win()
+        local source_tab = vim.api.nvim_get_current_tabpage()
+        local prev = last_buf[source_win]
+        if not prev or prev == sentinel or not vim.api.nvim_buf_is_valid(prev) then
+          local alt = vim.fn.bufnr("#")
+          if alt > 0 and alt ~= sentinel and vim.api.nvim_buf_is_valid(alt) then
+            prev = alt
+          end
+        end
+        if not prev or prev == sentinel or not vim.api.nvim_buf_is_valid(prev) then
+          for _, b in ipairs(vim.api.nvim_list_bufs()) do
+            if b ~= sentinel and vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted then
+              prev = b
+              break
+            end
+          end
+        end
+        redirecting = true
+        vim.schedule(function()
+          if
+            vim.api.nvim_win_is_valid(source_win)
+            and prev
+            and vim.api.nvim_buf_is_valid(prev)
+            and vim.api.nvim_win_get_buf(source_win) == sentinel
+          then
+            pcall(vim.api.nvim_win_set_buf, source_win, prev)
+          end
+          local cd_tab = find_codediff_tab()
+          if cd_tab and cd_tab ~= source_tab then
+            vim.api.nvim_set_current_tabpage(cd_tab)
+          end
+          redirecting = false
+        end)
+      end
+
+      local function nvchad_tabufline(direction)
+        local ok, tabufline = pcall(require, "nvchad.tabufline")
+        if not ok then
+          vim.cmd(direction > 0 and "bnext" or "bprevious")
+          return
+        end
+        if direction > 0 then
+          tabufline.tabuflineNext()
+        else
+          tabufline.tabuflinePrev()
+        end
+      end
+
+      local function cycle_buffers(direction)
+        local s = sentinel
+        local raw = vim.t.bufs
+        if not s or not vim.api.nvim_buf_is_valid(s) or type(raw) ~= "table" then
+          return nvchad_tabufline(direction)
+        end
+
+        local bufs = {}
+        local sentinel_index
+        for _, nr in ipairs(raw) do
+          if vim.api.nvim_buf_is_valid(nr) then
+            bufs[#bufs + 1] = nr
+            if nr == s then
+              sentinel_index = #bufs
+            end
+          end
+        end
+        vim.t.bufs = bufs
+
+        if not sentinel_index then
+          return nvchad_tabufline(direction)
+        end
+
+        local current_tab = vim.api.nvim_get_current_tabpage()
+        local current_buf = vim.api.nvim_get_current_buf()
+        local current_index
+        for i, nr in ipairs(bufs) do
+          if nr == current_buf then
+            current_index = i
+            break
+          end
+        end
+
+        local step = direction > 0 and 1 or -1
+        local target_index
+        if current_index then
+          target_index = ((current_index - 1 + step) % #bufs) + 1
+        else
+          target_index = 1
+        end
+
+        if bufs[target_index] == s then
+          local continuation_index = target_index
+          for _ = 1, #bufs do
+            continuation_index = ((continuation_index - 1 + step) % #bufs) + 1
+            if bufs[continuation_index] ~= s then
+              break
+            end
+          end
+          local continuation = bufs[continuation_index]
+          if continuation and vim.api.nvim_buf_is_valid(continuation) then
+            pcall(vim.api.nvim_win_set_buf, vim.api.nvim_get_current_win(), continuation)
+          end
+          local cd_tab = find_codediff_tab()
+          if cd_tab and cd_tab ~= current_tab then
+            vim.api.nvim_set_current_tabpage(cd_tab)
+          end
+          return
+        end
+
+        local target = bufs[target_index]
+        if target and vim.api.nvim_buf_is_valid(target) then
+          vim.cmd("buffer " .. target)
+        end
+      end
+
+      vim.keymap.set("n", "<Tab>", function()
+        cycle_buffers(1)
+      end, { desc = "Goto next buffer", silent = true, noremap = true })
+
+      vim.keymap.set("n", "<S-Tab>", function()
+        cycle_buffers(-1)
+      end, { desc = "Goto previous buffer", silent = true, noremap = true })
+
+      vim.api.nvim_create_autocmd("BufEnter", {
+        callback = function(event)
+          if sentinel and event.buf == sentinel then
+            redirect_from_sentinel()
+          else
+            last_buf[vim.api.nvim_get_current_win()] = event.buf
+          end
+        end,
+      })
+
+      vim.api.nvim_create_autocmd("TabEnter", {
+        callback = function()
+          if find_codediff_tab() then
+            sync_sentinel_to_tabs()
+          end
+        end,
+      })
+
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "CodeDiffRender",
+        callback = function(event)
+          local tabpage = event.data and event.data.tabpage
+          if not tabpage then
+            return
+          end
+          sync_sentinel_to_tabs()
+          local codediff = require("codediff")
+          codediff.set_keymap(tabpage, "n", "<Tab>", "<cmd>tabnext<CR>", {
+            desc = "Next Neovim tab",
+          })
+          codediff.set_keymap(tabpage, "n", "<S-Tab>", "<cmd>tabprevious<CR>", {
+            desc = "Previous Neovim tab",
+          })
+        end,
+      })
+
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "CodeDiffClose",
+        callback = function()
+          vim.schedule(function()
+            if not find_codediff_tab() then
+              remove_sentinel()
+            end
+          end)
+        end,
+      })
+    end,
+  },
+  {
+    "OXY2DEV/markview.nvim",
+    lazy = false,
     opts = {
-      window = {
-        blend = 0,
+      preview = {
+        -- Keep the render active in visual modes too, but yanks still copy
+        -- the original markdown since rendering only uses extmarks.
+        modes = { "n", "no", "c", "v", "V", "\22" },
       },
     },
   },

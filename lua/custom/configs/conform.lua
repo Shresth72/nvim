@@ -27,8 +27,8 @@ conform.setup {
 
   formatters_by_ft = {
     c = { "uncrustify" },
-    cpp = { "uncrustify" },
-    -- cpp = { "clang-format" },
+    -- cpp = { "uncrustify" },
+    cpp = { "clang-format" },
 
     lua = { "stylua" },
     gdscript = { "gdformat" },
